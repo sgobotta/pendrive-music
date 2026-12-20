@@ -173,6 +173,7 @@ cmd_tag() {
   [[ -n $root ]] || { need_volume; root=$VOLUME; }
   root=${root%/}
   check_dir "$root"; need_ffmpeg
+  root=$(cd "$root" && pwd)   # absolute: "." would match -name ".*" below and be pruned
   say "This will rewrite the ID3 tags of every mp3 under $root, from its path."
   warn "Don't unplug mid-run: the file being written would be left broken (re-sync it)."
   confirm
