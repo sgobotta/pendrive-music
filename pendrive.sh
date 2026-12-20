@@ -9,7 +9,7 @@
 # Commands:
 #   sync [SRC] [DEST]   copy new files/folders from SRC (default: current folder)
 #                       to DEST (default: VOLUME), never overwriting existing
-#                       ones; names written accent-free
+#                       ones; names written accent-free, mp3s tagged (see tag)
 #   fix-order [DIR]     strip accents from names under DIR (default: VOLUME), then
 #                       rewrite every folder table in alphabetical order
 #   rename [DIR]        only strip accents from names under DIR (default: VOLUME)
@@ -22,6 +22,11 @@
 #                       e.g. --skip 4 -3   or   --skip 4,-3
 #                       -X, --strip removes TEXT from song titles (repeatable)
 #                       e.g. --strip "- Genesis" -X "(Remastered)"
+#   tag [DIR]           write ID3 tags (v2.3 + v1) to every mp3 under DIR
+#                       (default: VOLUME), taken from its path, accent-free:
+#                       Artist/1978 - Album/02 - Title.mp3 → title "Title",
+#                       track 2, album "1978 - Album", artist, year 1978
+#                       (the stereo then shows "Title", not "02 - Title")
 #   info [DIR]          artists, albums, songs (.mp3), hours of music and space
 #                       used under DIR (default: current folder), and the free
 #                       space here and on VOLUME
@@ -48,7 +53,7 @@ warn() { echo "$TAG ${C_WARN}!${C_OFF} $*" >&2; }
 die()  { echo "$TAG ${C_ERR}✗ $*${C_OFF}" >&2; exit 1; }
 banner() { echo "$TAG ${C_DIM}▸${C_OFF} ${C_TAG}$1${C_OFF}"; }   # start of a command
 done_msg() { echo "$TAG ${C_OK}✓ $*${C_OFF}"; }                   # end of a command
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; }
 
 confirm() {
   read -rp "$TAG ${C_DIM}│${C_OFF} Type YES to continue: " ok
@@ -129,6 +134,68 @@ cmd_rename() {
   done_msg "Done."
 }
 
+# ---------- tags: ID3 built from the path ----------
+# rel = path under the library/drive root. Layout Artist/[YYYY - ]Album/[NN - ]Title.mp3;
+# Artist/Title.mp3 works too. Track prefix = 1-3 digits, so "2015 - Fugue State.mp3"
+# (a whole album as one file) keeps its year in the title.
+# Sets T_TITLE T_TRACK T_ALBUM T_ARTIST T_YEAR (empty = not written).
+tags_for() {
+  local rel base parts n
+  rel=$(ascii "$1") base=${rel##*/} T_TRACK='' T_ALBUM='' T_ARTIST='' T_YEAR=''
+  base=${base%.*}
+  if [[ $base =~ ^([0-9]{1,3})\ -\ (.+)$ ]]; then
+    T_TRACK=$((10#${BASH_REMATCH[1]})) base=${BASH_REMATCH[2]}
+  fi
+  T_TITLE=$base
+  IFS=/ read -ra parts <<<"$rel"
+  n=${#parts[@]}
+  if ((n == 2)); then T_ARTIST=${parts[0]}; fi   # Artist/Title.mp3
+  if ((n >= 3)); then T_ALBUM=${parts[n-2]} T_ARTIST=${parts[n-3]}; fi
+  if [[ $T_ALBUM =~ ^([0-9]{4})\ -\  ]]; then T_YEAR=${BASH_REMATCH[1]}; fi
+}
+
+# Copy mp3 $1 to $2 with tags from rel path $3. Audio is copied, not re-encoded;
+# every old tag (YouTube description, lyrics, cover) is dropped.
+write_tagged() {
+  tags_for "$3"
+  ffmpeg -nostdin -v error -y -i "$1" -map 0:a -c copy -map_metadata -1 -map_chapters -1 \
+    -fflags +bitexact -id3v2_version 3 -write_id3v1 1 \
+    -metadata "title=$T_TITLE" -metadata "track=$T_TRACK" -metadata "album=$T_ALBUM" \
+    -metadata "artist=$T_ARTIST" -metadata "date=$T_YEAR" -f mp3 "$2"
+}
+
+need_ffmpeg() { command -v ffmpeg >/dev/null || die "ffmpeg not installed (brew install ffmpeg)"; }
+
+is_mp3() { [[ $(tr '[:upper:]' '[:lower:]' <<<"${1##*.}") == mp3 ]]; }
+
+cmd_tag() {
+  local root=${1:-} file rel want have tmp n=0 kept=0
+  [[ -n $root ]] || { need_volume; root=$VOLUME; }
+  root=${root%/}
+  check_dir "$root"; need_ffmpeg
+  say "This will rewrite the ID3 tags of every mp3 under $root, from its path."
+  warn "Don't unplug mid-run: the file being written would be left broken (re-sync it)."
+  confirm
+  tmp=$(mktemp)
+  while IFS= read -r -d '' file; do
+    rel=${file#"$root"/}
+    tags_for "$rel"
+    want=$(printf '%s\n' "TAG:album=$T_ALBUM" "TAG:artist=$T_ARTIST" "TAG:date=$T_YEAR" \
+             "TAG:title=$T_TITLE" "TAG:track=$T_TRACK" | grep -v '=$' | sort)
+    have=$(ffprobe -v error -show_entries format_tags=title,track,album,artist,date \
+             -of default=nw=1 "$file" | sort)
+    if [[ $want == "$have" ]]; then kept=$((kept + 1)); continue; fi   # already right
+    write_tagged "$file" "$tmp" "$rel" || { warn "failed: $rel"; continue; }
+    # write back into the same file (not mv): keeps its place in the FAT folder table
+    cat "$tmp" > "$file"
+    say "tagged: $rel"
+    n=$((n + 1))
+  done < <(find "$root" -name '.*' -prune -o -type f -iname '*.mp3' -print0 | sort -z)
+  rm -f "$tmp"
+  clean_dotfiles "$root"
+  done_msg "$n file(s) tagged, $kept already up to date."
+}
+
 # ---------- sync: copy what's missing, never overwrite ----------
 # Like `rsync -r --ignore-existing`, but compares against the accent-free name
 # so "Fito Páez" on the Mac matches "Fito Paez" already on the drive.
@@ -137,7 +204,7 @@ cmd_sync() {
   src=${src%/}
   [[ -n $dest ]] || { need_volume; dest=$VOLUME; }
   dest=${dest%/}
-  check_dir "$src"; check_dir "$dest"
+  check_dir "$src"; check_dir "$dest"; need_ffmpeg
   say "Syncing $src → $dest"
   [[ $(uname) == Darwin ]] && cp+=(-X)   # -X: don't create ._ metadata files
 
@@ -148,7 +215,11 @@ cmd_sync() {
     out=$dest/$name
     [[ -e $out ]] && continue
     mkdir -p "${out%/*}"
-    "${cp[@]}" "$file" "$out"
+    if is_mp3 "$out"; then
+      write_tagged "$file" "$out" "$name" || { rm -f "$out"; die "couldn't copy $rel"; }
+    else
+      "${cp[@]}" "$file" "$out"
+    fi
     say "copied: $name"
     n=$((n + 1))
   done < <(find "$src" -type f ! -path '*/.*' -print0 | sort -z)
@@ -346,6 +417,7 @@ case $cmd in
   rename)    cmd_rename "${1:-}" ;;
   fatsort)   cmd_fatsort "${1:-}" ;;
   dl)        cmd_dl "$@" ;;
+  tag)       cmd_tag "${1:-}" ;;
   info)      cmd_info "${1:-}" ;;
   help|-h|--help) usage ;;
   *) usage >&2; die "unknown command: $cmd" ;;
